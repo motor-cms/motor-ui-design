@@ -13,7 +13,7 @@ concurrency:
 
 permissions:
   contents: write   # git push version bump / tags (GITHUB_TOKEN)
-  id-token: write   # OIDC -> Infisical for the npm publish token (no stored NPM_TOKEN)
+  id-token: write   # OIDC -> npm trusted publishing (no stored npm token)
 
 jobs:
   prerelease:
@@ -132,31 +132,35 @@ jobs:
           pnpm changeset version
           echo "versioned=true" >> "$GITHUB_OUTPUT"
 
-      # Direct `pnpm publish` per package. We avoid `pnpm changeset publish`
-      # because the changesets/pnpm-11/npm-10.9 combo silently returns
-      # "E404 undefined". `pnpm publish` resolves `workspace:` ranges.
-      - name: Fetch npm token from Infisical (OIDC, no stored token)
-        if: steps.changesets.outputs.has_changesets == 'true' && steps.pkgs.outputs.changed == 'true'
-        uses: Infisical/secrets-action@v1.0.7
-        with:
-          method: oidc
-          domain: https://secrets.tastatur-und-maus.net
-          identity-id: ${{ secrets.INFISICAL_IDENTITY_ID }}
-          project-slug: ${{ secrets.INFISICAL_PROJECT_SLUG }}
-          env-slug: prod
-          secret-path: /
-        # exports NPM_TOKEN to the job env for the publish step
+      # Per package: pnpm pack (resolves `workspace:` ranges), then npm publish of the tarball (publish_one).
+      # Not `pnpm changeset publish`: the changesets/pnpm-11/npm-10.9 combo silently returned "E404 undefined".
+      - name: npm for trusted publishing
+        if: steps.version.outputs.versioned == 'true'
+        run: |
+          npm install -g npm@^11.5.1
+          npm --version
       - name: Publish to npm
         if: steps.version.outputs.versioned == 'true'
         id: publish
         run: |
           set -e
           FAILED=()
+          # Trusted publishing (OIDC, tum-cluster_k8s#127): no npm token in this job. pnpm pack resolves the
+          # `workspace:` ranges; npm (>= 11.5.1) publishes the tarball and does the OIDC exchange itself.
+          publish_one() {
+            local dir="$RUNNER_TEMP/pack/$(basename "$1")"
+            rm -rf "$dir" && mkdir -p "$dir"
+            ( cd "$1" && pnpm pack --pack-destination "$dir" >/dev/null ) || return 1
+            if grep -q '"workspace:' <(tar -xOzf "$dir"/*.tgz package/package.json); then
+              echo "::error::$1: the packed package.json still has a workspace: range"; return 1
+            fi
+            npm publish "$dir"/*.tgz --access public --tag "$2"
+          }
           for pkg in packages/*; do
             NAME=$(node -p "require('./$pkg/package.json').name")
             VERSION=$(node -p "require('./$pkg/package.json').version")
             echo "::group::Publishing $NAME@$VERSION (tag: ${{ steps.tag.outputs.tag }})"
-            if ( cd "$pkg" && pnpm publish --access public --tag ${{ steps.tag.outputs.tag }} --no-git-checks ); then
+            if publish_one "$pkg" ${{ steps.tag.outputs.tag }}; then
               echo "ok $NAME@$VERSION"
             else
               echo "failed $NAME@$VERSION"
@@ -169,9 +173,6 @@ jobs:
             exit 1
           fi
           echo "published=true" >> "$GITHUB_OUTPUT"
-        env:
-          NPM_TOKEN: ${{ env.NPM_TOKEN }}
-          NODE_AUTH_TOKEN: ${{ env.NPM_TOKEN }}
 
       - name: Commit version updates
         if: steps.publish.outputs.published == 'true'
